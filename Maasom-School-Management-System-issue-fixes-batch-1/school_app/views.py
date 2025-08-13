@@ -104,6 +104,7 @@ def add_student(request):
 
         academic_level_id = request.POST.get('academic_level')
         registration_fee_paid = request.POST.get('registration_fee_paid') == 'on'
+        card_number = request.POST.get('card_number', '').strip()
 
         # Validation
         if not first_name: error_messages.append("الاسم الأول مطلوب.")
@@ -136,6 +137,9 @@ def add_student(request):
 
         if not academic_level_id: error_messages.append("المستوى الدراسي مطلوب.")
 
+        if card_number and Student.objects.filter(card_number=card_number).exists():
+            error_messages.append("رقم البطاقة المدخل مستخدم بالفعل. يرجى استخدام بطاقة أخرى.")
+
         academic_level = None
         if academic_level_id:
             try:
@@ -163,9 +167,13 @@ def add_student(request):
                 academic_level=academic_level,
                 registration_fee_paid=registration_fee_paid
             )
-            # Generate and save card number
-            current_year = datetime.date.today().year
-            student.card_number = f"CARD-{current_year}-{student.id:05d}"
+            # Handle card number assignment
+            if card_number:
+                student.card_number = card_number
+            else:
+                # Generate a card number if not provided
+                current_year = datetime.date.today().year
+                student.card_number = f"CARD-{current_year}-{student.id:05d}"
             student.save()
             # log_action call removed for add_student
 
@@ -231,11 +239,12 @@ def student_detail(request, student_id):
         if group.price_per_4_sessions and group.price_per_4_sessions > 0:
             price_per_session = group.price_per_4_sessions / Decimal('4.0')
 
-        first_attendance_record = Attendance.objects.filter(
+        first_attended_record = Attendance.objects.filter(
             student=student,
-            session__group=group
+            session__group=group,
+            present=True
         ).select_related('session').order_by('session__date').first()
-        effective_enrollment_date = first_attendance_record.session.date if first_attendance_record else None
+        effective_enrollment_date = first_attended_record.session.date if first_attended_record else None
 
         # Start with sessions up to today
         sessions_for_group_qs = group.sessions.filter(date__lte=today)
@@ -1256,10 +1265,9 @@ def manage_session_attendance(request, session_id):
 def attendance_register(request):
     today = timezone.now().date()
     sessions = Session.objects.filter(date=today).select_related('group').order_by('group__name', 'start_time')
-    students = Student.objects.all().order_by('first_name', 'last_name') # Keep student list as is, not filtered by today
+    # students list removed, it will be populated by JS
     context = {
         'sessions': sessions,
-        'students': students,
         'page_title': f"تسجيل الحضور والغياب ليوم {today.strftime('%Y-%m-%d')}"
     }
     return render(request, 'school_app/attendance_register.html', context)
@@ -1918,20 +1926,38 @@ def api_sessions(request):
     return JsonResponse(data, safe=False)
 
 def api_get_session_attendance(request, session_id):
-    session = get_object_or_404(Session, id=session_id)
-    attendance_records = Attendance.objects.filter(session=session).select_related('student').order_by('student__last_name', 'student__first_name') # Or 'created_at'
+    session = get_object_or_404(Session.objects.select_related('group'), id=session_id)
+    group_students = session.group.students.all().order_by('last_name', 'first_name')
+
+    # Get all attendance records for this session in one query
+    session_attendance_records = Attendance.objects.filter(session=session).select_related('student')
+    attendance_map = {record.student_id: record for record in session_attendance_records}
 
     data = []
-    for record in attendance_records:
-        data.append({
-            'student_id': record.student.id,
-            'first_name': record.student.first_name,
-            'last_name': record.student.last_name,
-            'paid': record.student_paid_for_session,
-            'present': record.present,
-            'excused_absence': record.excused_absence,
-            'attendance_time': record.created_at.strftime("%Y-%m-%d %H:%M:%S") if record.created_at else None # Handle if created_at can be null
-        })
+    for student in group_students:
+        record = attendance_map.get(student.id)
+
+        status_data = {
+            'student_id': student.id,
+            'first_name': student.first_name,
+            'last_name': student.last_name,
+            'paid': False,
+            'present': False,
+            'excused_absence': False,
+            'attendance_time': None,
+            'status': 'absent' # Default status if a record exists but isn't 'present'
+        }
+
+        if record:
+            status_data.update({
+                'paid': record.student_paid_for_session,
+                'present': record.present,
+                'excused_absence': record.excused_absence,
+                'attendance_time': record.created_at.strftime("%Y-%m-%d %H:%M:%S") if record.created_at else None,
+                'status': 'present' if record.present else ('excused' if record.excused_absence else 'absent')
+            })
+
+        data.append(status_data)
 
     return JsonResponse({'session_id': session_id, 'attendance': data})
 
@@ -2038,11 +2064,12 @@ def student_monthly_payment_view(request, student_id):
             if selected_group.price_per_4_sessions > 0:
                 price_per_session = selected_group.price_per_4_sessions / Decimal('4')
 
-            first_attendance_record = Attendance.objects.filter(
+            first_attended_record = Attendance.objects.filter(
                 student=student,
-                session__group=selected_group
+                session__group=selected_group,
+                present=True
             ).order_by('session__date').first()
-            effective_enrollment_date = first_attendance_record.session.date if first_attendance_record else None
+            effective_enrollment_date = first_attended_record.session.date if first_attended_record else None
 
             all_student_sessions_for_group = Session.objects.filter(
                 group=selected_group
@@ -2534,15 +2561,17 @@ def teacher_monthly_payment_view(request, teacher_id):
                         teacher_compensated=False
                     ).order_by('date', 'start_time').prefetch_related('attendance_set__student', 'group__students')
 
-                    # Determine student effective enrollment dates for the selected group
-                    student_effective_enrollment_dates = {}
-                    for s_in_group in selected_group.students.all():
-                        first_attendance = Attendance.objects.filter(
-                            student=s_in_group,
-                            session__group=selected_group
-                        ).order_by('session__date').first()
-                        if first_attendance:
-                            student_effective_enrollment_dates[s_in_group.id] = first_attendance.session.date
+                    # Determine student effective enrollment dates (first actual attendance) for the selected group
+                    from django.db.models import Min
+                    first_attended_dates = Attendance.objects.filter(
+                        student__in=selected_group.students.all(),
+                        session__group=selected_group,
+                        present=True
+                    ).values('student_id').annotate(first_date=Min('session__date'))
+
+                    student_effective_enrollment_dates = {
+                        item['student_id']: item['first_date'] for item in first_attended_dates
+                    }
 
                     for session_obj in sessions_for_payment_calculation:
                         student_statuses = []
@@ -2658,39 +2687,34 @@ def teacher_monthly_payment_view(request, teacher_id):
 
                 for session_id_str in selected_session_ids:
                     session_obj_calc = get_object_or_404(Session, id=int(session_id_str), group=current_group_post)
-
                     session_presences = 0
                     session_unexcused_absences_counted = 0
 
                     for student_in_group_calc in current_group_post.students.all():
                         enrollment_date_calc = student_effective_enrollment_dates_post.get(student_in_group_calc.id)
                         if enrollment_date_calc and session_obj_calc.date < enrollment_date_calc:
-                            continue # Skip student not enrolled for this session
+                            continue
 
                         att_calc = Attendance.objects.filter(student=student_in_group_calc, session=session_obj_calc).first()
                         if att_calc:
                             if att_calc.present:
                                 session_presences += 1
-                            elif not att_calc.excused_absence: # Absent and Unexcused
-                                # Check if this specific student's unexcused absence is to be counted for payment
-                                # The form name would be e.g. "count_unexcused_{session_id}_{student_id}"
-                                # For simplicity, the prompt implies: "list of student IDs whose absences should be counted as 'unexcused' for payment calculation (or all unexcused absences if not individually toggled)"
-                                # Current implementation: count all unexcused absences of enrolled students for the selected sessions.
-                                # Individual toggling per student per session for payment is a UI enhancement not yet built.
+                            elif not att_calc.excused_absence:
+                                absence_checkbox_name = f'count_absence_{session_id_str}_{student_in_group_calc.id}'
+                                if request.POST.get(absence_checkbox_name) == 'on':
+                                    session_unexcused_absences_counted += 1
+                        elif not (enrollment_date_calc and session_obj_calc.date < enrollment_date_calc):
+                            absence_checkbox_name = f'count_absence_{session_id_str}_{student_in_group_calc.id}'
+                            if request.POST.get(absence_checkbox_name) == 'on':
                                 session_unexcused_absences_counted += 1
-                        # else: No attendance record implies student was absent, unexcused, and not enrolled or record missing.
-                        # If student was enrolled (not skipped by date check) but no record, treat as unexcused absence.
-                        elif not (enrollment_date_calc and session_obj_calc.date < enrollment_date_calc) : # ensure they should have an attendance
-                             session_unexcused_absences_counted += 1
-
 
                     total_presences += session_presences
                     total_unexcused_absences_for_payment += session_unexcused_absences_counted
 
                     detailed_breakdown_for_session_storage.append({
                         'session_id': session_obj_calc.id,
-                        'date': session_obj_calc.date.isoformat(), # Store as string for JSON
-                        'time': session_obj_calc.start_time.isoformat(), # Store as string
+                        'date': session_obj_calc.date.isoformat(),
+                        'time': session_obj_calc.start_time.isoformat(),
                         'presences': session_presences,
                         'unexcused_absences_counted': session_unexcused_absences_counted
                     })
@@ -2701,17 +2725,16 @@ def teacher_monthly_payment_view(request, teacher_id):
                 request.session['calculated_teacher_payment_details'] = {
                     'group_id': current_group_post.id,
                     'group_name': current_group_post.name,
-                    'teacher_price_per_student_session': str(teacher_price_decimal_post), # Store as string
-                    'selected_session_ids': selected_session_ids, # List of session IDs
+                    'teacher_price_per_student_session': str(teacher_price_decimal_post),
+                    'selected_session_ids': selected_session_ids,
                     'total_presences': total_presences,
                     'total_unexcused_absences_for_payment': total_unexcused_absences_for_payment,
                     'total_payable_instances': total_payable_instances,
-                    'calculated_total_payment': str(calculated_total_payment), # Store as string
-                    'detailed_breakdown': detailed_breakdown_for_session_storage # Store detailed breakdown
+                    'calculated_total_payment': str(calculated_total_payment),
+                    'detailed_breakdown': detailed_breakdown_for_session_storage
                 }
                 messages.success(request, "تم حساب الدفع. يرجى مراجعة التفاصيل أدناه ثم تأكيد الدفع.")
 
-            # Redirect back to the same page with GET parameters to display calculation
             return redirect(reverse('teacher_monthly_payment', args=[teacher_id]) + f'?group_id={group_id_post}&teacher_price_per_student_session={teacher_price_str_post}')
 
         elif action == 'process_payment':
@@ -2723,45 +2746,38 @@ def teacher_monthly_payment_view(request, teacher_id):
             else:
                 session_ids_to_mark_compensated = payment_details_to_process.get('selected_session_ids', [])
                 final_payment_amount = Decimal(payment_details_to_process.get('calculated_total_payment', '0'))
-
                 compensated_count = 0
-                for session_id_comp_str in session_ids_to_mark_compensated:
-                    try:
-                        session_to_comp = Session.objects.get(id=int(session_id_comp_str), group=current_group_post)
+
+                with transaction.atomic():
+                    sessions_to_update = Session.objects.filter(id__in=session_ids_to_mark_compensated, group=current_group_post)
+                    for session_to_comp in sessions_to_update:
                         if session_to_comp.teacher_attended and not session_to_comp.teacher_compensated:
                             session_to_comp.teacher_compensated = True
-                            # Optionally: record the amount paid for this session if it's useful for auditing
-                            # session_to_comp.amount_compensated_to_teacher = ... (this would require more detailed per-session calculation storage)
                             session_to_comp.save()
                             compensated_count += 1
-                        # else: handle already compensated or not attended - though selection should prevent this.
-                    except Session.DoesNotExist:
-                        messages.warning(request, f"الحصة برقم ID {session_id_comp_str} لم يتم العثور عليها للدفع.")
 
                 if compensated_count > 0:
-                    # Log the payment (ActionLog or a dedicated PaymentLog model)
                     log_action(
                         action_type='teacher_payment_processed',
-                        object_name=f"Teacher {teacher.id} - {teacher.first_name} {teacher.last_name} for Group {current_group_post.name}",
-                        details=f"Paid: {final_payment_amount} DZD for {compensated_count} sessions. Price per student/session: {teacher_price_decimal_post}. Details: {payment_details_to_process}"
+                        object_name=f"Teacher {teacher.id} for Group {current_group_post.name}",
+                        details=f"Paid: {final_payment_amount} DZD for {compensated_count} sessions. Details: {payment_details_to_process}"
                     )
                     messages.success(request, f"تم تسجيل دفع المستحقات لـ {compensated_count} حصة بنجاح. المبلغ الإجمالي: {final_payment_amount} دج.")
 
-                    # Prepare for receipt link
                     receipt_url = reverse('print_teacher_payment_receipt', args=[teacher_id, current_group_post.id]) + \
                                   f"?amount_paid={final_payment_amount}" + \
-                                  f"&price_per_session={teacher_price_decimal_post}" + \
+                                  f"&price_per_session={payment_details_to_process.get('teacher_price_per_student_session',0)}" + \
                                   f"&total_presences={payment_details_to_process.get('total_presences',0)}" + \
                                   f"&total_absences_counted={payment_details_to_process.get('total_unexcused_absences_for_payment',0)}" + \
                                   f"&effective_instances={payment_details_to_process.get('total_payable_instances',0)}" + \
                                   f"&session_ids={','.join(session_ids_to_mark_compensated)}"
                     request.session['last_teacher_payment_receipt_url'] = receipt_url
 
-                    # Clear the calculation from session after processing
-                    if 'calculated_teacher_payment_details' in request.session:
-                        del request.session['calculated_teacher_payment_details']
                 else:
                     messages.info(request, "لم يتم تحديث أي حصص كمدفوعة. قد تكون دفعت مسبقاً أو لم يتم تحديد حصص صالحة.")
+
+                if 'calculated_teacher_payment_details' in request.session:
+                    del request.session['calculated_teacher_payment_details']
 
             return redirect(reverse('teacher_monthly_payment', args=[teacher_id]) + f'?group_id={group_id_post}&teacher_price_per_student_session={teacher_price_str_post}')
 

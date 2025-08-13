@@ -51,6 +51,11 @@
       </div>
 
       <div class="form-group">
+        <label for="card_number">رقم البطاقة (اختياري):</label>
+        <input type="text" class="form-control" id="card_number" name="card_number" value="{{ values.card_number }}" placeholder="امسح البطاقة أو أدخل الرقم يدوياً">
+      </div>
+
+      <div class="form-group">
         <label>تاريخ الميلاد:</label>
         <div class="input-group">
           <input type="number" class="form-control" name="birth_day" placeholder="اليوم (1-31)" value="{{ values.birth_day }}" min="1" max="31" required>

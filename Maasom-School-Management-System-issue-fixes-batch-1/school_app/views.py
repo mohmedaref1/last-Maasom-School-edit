@@ -2040,6 +2040,103 @@ def api_cancel_attendance(request):
         logger.error(f"Error cancelling attendance for session {session_id}, student {student_id}: {e}")
         return JsonResponse({'status': 'error', 'message': f'حدث خطأ غير متوقع: {str(e)}'}, status=500)
 
+@csrf_exempt
+@require_POST
+def api_record_attendance_by_student(request):
+    try:
+        data = json.loads(request.body)
+        student_identifier = data.get('student_identifier')
+    except json.JSONDecodeError:
+        return JsonResponse({'status': 'error', 'message': 'بيانات JSON غير صالحة.'}, status=400)
+
+    if not student_identifier:
+        return JsonResponse({'status': 'error', 'message': 'معرف الطالب مطلوب.'}, status=400)
+
+    # Find the student by ID, card number, or name
+    student = None
+    if isinstance(student_identifier, int) or student_identifier.isdigit():
+        student = Student.objects.filter(Q(pk=int(student_identifier)) | Q(card_number=str(student_identifier))).first()
+    else:
+        # Search by name (first name, last name, or full name)
+        parts = student_identifier.split()
+        if len(parts) > 1:
+            student = Student.objects.filter(first_name__iexact=parts[0], last_name__iexact=parts[1]).first()
+        if not student:
+            student = Student.objects.filter(Q(first_name__iexact=student_identifier) | Q(last_name__iexact=student_identifier)).first()
+
+    if not student:
+        return JsonResponse({'status': 'error', 'message': 'الطالب غير موجود.'}, status=404)
+
+    # Find the nearest session for the student within the time window
+    now = timezone.now()
+    time_window_start = now - timedelta(hours=2)
+    time_window_end = now + timedelta(hours=2)
+
+    student_groups = student.group_set.all()
+    if not student_groups.exists():
+        return JsonResponse({'status': 'error', 'message': 'هذا الطالب غير مسجل في أي فوج.'}, status=404)
+
+    potential_sessions = []
+    for group in student_groups:
+        sessions_in_group = Session.objects.filter(group=group, date=now.date())
+        for session in sessions_in_group:
+            session_start_dt = timezone.make_aware(datetime.datetime.combine(session.date, session.start_time))
+            if time_window_start <= session_start_dt <= time_window_end:
+                time_diff = abs(session_start_dt - now)
+                potential_sessions.append((time_diff, session))
+
+    if not potential_sessions:
+        return JsonResponse({'status': 'error', 'message': 'لا توجد حصة نشطة لهذا الطالب في الوقت الحالي.'}, status=404)
+
+    # Find the session with the minimum time difference (the nearest one)
+    potential_sessions.sort(key=lambda x: x[0])
+    target_session = potential_sessions[0][1]
+
+    # Check for existing attendance
+    if Attendance.objects.filter(student=student, session=target_session).exists():
+        return JsonResponse({
+            'status': 'already_registered',
+            'message': f'الطالب {student.first_name} {student.last_name} مسجل بالفعل في هذه الحصة.',
+            'student_name': f'{student.first_name} {student.last_name}',
+            'session_info': f'{target_session.group.name} - {target_session.date}'
+        }, status=200)
+
+    # Create the attendance record
+    try:
+        attendance = Attendance.objects.create(
+            student=student,
+            session=target_session,
+            present=True,
+            student_paid_for_session=False # Default, check payment status next
+        )
+
+        # Check payment status
+        paid_for_session = False
+        # A simple check could be to see if there's a prepaid balance that can cover this session
+        price_per_session = target_session.group.price_per_4_sessions / 4 if target_session.group.price_per_4_sessions else 0
+        if student.prepaid_balance >= price_per_session > 0:
+             # This is a complex decision - should scanning auto-deduct from prepaid?
+             # For now, we just check if it *could* be paid, not auto-deduct.
+             # Let's assume for now we just check the `student_paid_for_session` flag which is False by default.
+             pass # `paid_for_session` remains False unless explicitly paid.
+
+        # We will just return the status based on the default created value
+        payment_status_message = "الحصة غير مدفوعة" if not attendance.student_paid_for_session else ""
+
+        return JsonResponse({
+            'status': 'success',
+            'message': 'تم تسجيل الحضور بنجاح.',
+            'student_name': f'{student.first_name} {student.last_name}',
+            'session_info': f'{target_session.group.name} - {target_session.date}',
+            'payment_status_message': payment_status_message,
+            'session_id': target_session.id
+        }, status=201)
+
+    except Exception as e:
+        logger.error(f"Error creating attendance for student {student.id} in session {target_session.id}: {e}")
+        return JsonResponse({'status': 'error', 'message': 'حدث خطأ أثناء تسجيل الحضور.'}, status=500)
+
+
 # Student Monthly Payment View
 def student_monthly_payment_view(request, student_id):
     student = get_object_or_404(Student, id=student_id)
@@ -2335,15 +2432,11 @@ def student_monthly_payment_view(request, student_id):
                     if prepaid_used_this_transaction > Decimal('0.00') or (current_balance > Decimal('0.00') and current_price_per_session_post > Decimal('0.00')) :
                         student.save()
 
-                    receipt_url = None
-                    if successfully_paid_session_dates: # Check if any session was actually paid using the new list
-                        paid_session_ids_str = ",".join(list_of_session_ids_just_paid) # Still use IDs for receipt URL
+                    # Always try to generate a receipt URL if a payment was attempted
+                    if amount_paid_from_form > Decimal('0.00') or prepaid_used_this_transaction > Decimal('0.00'):
+                        paid_session_ids_str = ",".join(list_of_session_ids_just_paid)
                         receipt_url = reverse('print_student_payment_receipt', args=[student_id, current_group_details_post.id]) + f"?amount_paid={amount_paid_from_form}&session_ids={paid_session_ids_str}&prepaid_used={prepaid_used_this_transaction}"
                         request.session['last_payment_receipt_url'] = receipt_url
-                    elif not successfully_paid_session_dates and amount_paid_from_form > Decimal('0.00') and student.prepaid_balance > prepaid_used_this_transaction :
-                         # This means the entire amount_paid_from_form went to prepaid (plus any existing prepaid that was not used up)
-                         # No specific receipt for "added to prepaid" for now, but message is shown.
-                         pass
                     # The condition for amount_paid <= 0 (effective) is handled by the error message earlier.
 
             except ValueError: # Catches Decimal conversion error for amount_paid_str

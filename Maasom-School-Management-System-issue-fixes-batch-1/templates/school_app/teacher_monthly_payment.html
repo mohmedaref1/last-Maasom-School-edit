@@ -1,0 +1,185 @@
+{% extends 'base.html' %}
+
+{% block title %}الدفع الشهري للمدرس - {{ teacher.first_name }} {{ teacher.last_name }}{% endblock %}
+
+{% block page_title %}{{ page_title }}{% endblock %}
+
+{% block content %}
+<div class="container-fluid">
+    {% if messages %}
+        {% for message in messages %}
+            <div class="alert alert-{{ message.tags }} alert-dismissible fade show" role="alert">
+                {{ message|safe }}
+                <button type="button" class="close" data-dismiss="alert" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+        {% endfor %}
+    {% endif %}
+
+    <div class="card mb-4">
+        <div class="card-header">
+            <h3 class="card-title">معلومات المدرس</h3>
+        </div>
+        <div class="card-body">
+            <p><strong>الاسم:</strong> {{ teacher.first_name }} {{ teacher.last_name }}</p>
+            <p><strong>المادة الأساسية:</strong> {{ teacher.subject.name }}</p>
+        </div>
+    </div>
+
+    <div class="card mb-4">
+        <div class="card-header">
+            <h3 class="card-title">اختيار الفوج وتحديد سعر الحصة</h3>
+        </div>
+        <div class="card-body">
+            <form method="GET" action="{% url 'teacher_monthly_payment' teacher.id %}" class="mb-3">
+                <div class="form-row align-items-end">
+                    <div class="col-md-6">
+                        <label for="group_id_select">اختر الفوج:</label>
+                        <select name="group_id" id="group_id_select" class="form-control">
+                            <option value="">--- اختر فوجاً ---</option>
+                            {% for group_item in taught_groups %}
+                                <option value="{{ group_item.id }}" {% if selected_group and selected_group.id == group_item.id %}selected{% endif %}>
+                                    {{ group_item.name }} ({{ group_item.subject.name }})
+                                </option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="col-md-4">
+                        <label for="teacher_price_per_session_input">سعر الحصة للمدرس (دج):</label>
+                        <input type="number" name="teacher_price_per_session" id="teacher_price_per_session_input" class="form-control"
+                               value="{{ teacher_price_per_session_str|default_if_none:'' }}" step="0.01" min="0" placeholder="أدخل السعر">
+                    </div>
+                    <div class="col-md-2 mt-2 mt-md-0">
+                        <button type="submit" class="btn btn-primary btn-block">عرض الحصص</button>
+                    </div>
+                </div>
+            </form>
+
+            {% if selected_group and teacher_price_per_session_str %}
+                <hr>
+                <h4>الحصص غير المدفوعة للفوج: {{ selected_group.name }}</h4>
+                <p><em>السعر المحدد للمدرس لهذه الحصة: {{ teacher_price_per_session_str }} دج</em></p>
+
+                {% if not sessions_to_display %}
+                    <p class="alert alert-info">لا توجد حصص غير مدفوعة لهذا المدرس في هذا الفوج (أو لم يتم تسجيل حضور المدرس لأي حصص بعد).</p>
+                {% else %}
+                    <form method="POST" action="{% url 'teacher_monthly_payment' teacher.id %}">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="calculate_payment">
+                        <input type="hidden" name="group_id_hidden" value="{{ selected_group.id }}">
+                        <input type="hidden" name="teacher_price_per_session_hidden" value="{{ teacher_price_per_session_str }}">
+
+                        <div class="table-responsive mb-3">
+                            <table class="table table-sm table-bordered">
+                                <thead class="thead-light">
+                                    <tr>
+                                        <th><input type="checkbox" id="select_all_sessions_calc" title="اختيار كل الحصص"></th>
+                                        <th>تاريخ ووقت الحصة</th>
+                                        <th>عدد الطلاب الحاضرين فعلياً</th>
+                                        <th>الطلاب الغائبون (يمكن احتسابهم للدفع)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {% for s_info in sessions_to_display %}
+                                    <tr>
+                                        <td><input type="checkbox" name="sessions_to_pay_ids" value="{{ s_info.session_id }}" class="session-checkbox-calc"></td>
+                                        <td>{{ s_info.date|date:"Y-m-d" }} {{ s_info.time|time:"H:i" }}</td>
+                                        <td>{{ s_info.attended_students_count }}</td>
+                                        <td>
+                                            {% if s_info.absent_students %}
+                                                <ul>
+                                                {% for abs_student in s_info.absent_students %}
+                                                    <li>
+                                                        <input type="checkbox" name="counted_absence_for_session_{{ s_info.session_id }}_student_{{ abs_student.id }}"
+                                                               id="counted_absence_{{ s_info.session_id }}_{{ abs_student.id }}">
+                                                        <label for="counted_absence_{{ s_info.session_id }}_{{ abs_student.id }}" class="font-weight-normal">
+                                                            {{ abs_student.name }}
+                                                        </label>
+                                                    </li>
+                                                {% endfor %}
+                                                </ul>
+                                            {% else %}
+                                                <span class="text-muted">لا يوجد غياب</span>
+                                            {% endif %}
+                                        </td>
+                                    </tr>
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                        <button type="submit" class="btn btn-info"><i class="fas fa-calculator"></i> حساب المبلغ المستحق</button>
+                    </form>
+                {% endif %}
+
+
+                {% if calculated_payment_details %}
+                <div class="mt-4 p-3 border rounded bg-subtle">
+                    <h4>تفاصيل المبلغ المحسوب:</h4>
+                    <p><strong>عدد الحصص الفعلية المختارة للدفع:</strong> {{ calculated_payment_details.num_actual_sessions }}</p>
+                    <p><strong>عدد الغيابات المحتسبة كحضور (لأغراض الدفع للمدرس):</strong> {{ calculated_payment_details.total_counted_absences }}</p>
+                    <p><strong>إجمالي عدد الحصص الفعالة للدفع:</strong> {{ calculated_payment_details.final_effective_sessions }}</p>
+                    <p><strong>سعر الحصة للمدرس:</strong> {{ calculated_payment_details.teacher_price_per_session|floatformat:2 }} دج</p>
+                    <h5 class="text-success"><strong>إجمالي المبلغ المستحق للمدرس:</strong> {{ calculated_payment_details.total_amount_due|floatformat:2 }} دج</h5>
+
+                    <p class="mt-2"><strong>تفاصيل الحصص المحسوبة:</strong></p>
+                    <ul>
+                        {% for detail in calculated_payment_details.detailed_breakdown_sessions %}
+                            <li>حصة {{ detail.date|date:"Y-m-d" }} {{ detail.time|time:"H:i" }}: تم احتساب {{ detail.counted_absences }} غياب/غيابات.</li>
+                        {% endfor %}
+                    </ul>
+
+                    <form method="POST" action="{% url 'teacher_monthly_payment' teacher.id %}" class="mt-3">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="process_payment">
+                        <input type="hidden" name="group_id_hidden" value="{{ selected_group.id }}">
+                        <input type="hidden" name="teacher_price_per_session_hidden" value="{{ calculated_payment_details.teacher_price_per_session }}">
+                        <input type="hidden" name="sessions_paid_ids_json" value="{{ calculated_payment_details.sessions_paid_ids_json }}">
+                        {# We don't strictly need counted_absences_data_json for process_payment as the amount is already calculated.
+                           However, it could be useful for logging or if re-calculation logic was more complex.
+                           For now, it's not directly used in the process_payment part of the view. #}
+
+                        <button type="submit" class="btn btn-success"><i class="fas fa-check-circle"></i> تأكيد ودفع المبلغ</button>
+                        <a href="{% url 'teacher_monthly_payment' teacher.id %}?group_id={{ selected_group.id }}&teacher_price_per_session={{ teacher_price_per_session_str }}" class="btn btn-secondary">إلغاء وإعادة الحساب</a>
+                    </form>
+                </div>
+                {% endif %}
+
+            {% elif request.GET.group_id %}
+                <p class="text-danger">الرجاء إدخال سعر الحصة للمدرس لهذا الفوج لعرض الحصص.</p>
+            {% else %}
+                <p class="text-info">الرجاء اختيار فوج وإدخال سعر الحصة للمدرس لعرض التفاصيل.</p>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const groupSelect = document.getElementById('group_id_select');
+    const priceInput = document.getElementById('teacher_price_per_session_input');
+
+    // Persist price input if group changes, or submit form
+    if (groupSelect) {
+        groupSelect.addEventListener('change', function() {
+            // If price is already entered, auto-submit. Otherwise, user needs to fill price then click button.
+            if (priceInput && priceInput.value) {
+                this.form.submit();
+            }
+        });
+    }
+
+    // Select/Deselect all sessions for calculation
+    const selectAllCalcCheckbox = document.getElementById('select_all_sessions_calc');
+    if (selectAllCalcCheckbox) {
+        selectAllCalcCheckbox.addEventListener('change', function() {
+            document.querySelectorAll('.session-checkbox-calc').forEach(checkbox => {
+                checkbox.checked = this.checked;
+            });
+        });
+    }
+});
+</script>
+{% endblock %}

@@ -1,0 +1,648 @@
+{% extends 'base.html' %}
+
+{% block title %}تسجيل الحضور{% endblock %}
+
+{% block page_title %}{{ page_title|default:"تسجيل الحضور" }}{% endblock %}
+
+{% block content %}
+<div class="card mb-4">
+  <div class="card-header">
+    <h2 class="card-title">1. اختيار الحصة</h2>
+  </div>
+  <div class="card-body">
+    <div class="form-group">
+      <label for="session-select">اختر الحصة:</label>
+      <select id="session-select" name="session_id" class="form-control">
+        <option value="">--- اختر الحصة ---</option>
+        {% for session in sessions %}
+          <option value="{{ session.id }}" data-group-id="{{ session.group.id }}">
+            {{ session.group.name }} - {{ session.date|date:"Y-m-d" }} {{ session.start_time|time:"H:i" }}
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-header">
+    <h2 class="card-title">2. تسجيل حضور الطالب</h2>
+  </div>
+  <div class="card-body">
+    <div class="form-group">
+      <label for="scan-input">مسح الباركود / QR الخاص بالطالب:</label>
+      <input type="text" id="scan-input" name="student_barcode" class="form-control" placeholder="مسح بطاقة الطالب أو إدخال الرقم المميز يدوياً" autofocus>
+    </div>
+
+    <hr>
+
+    <div class="form-group mt-1">
+      <label for="student-select">أو اختيار الطالب يدوياً:</label>
+      <select id="student-select" name="student_id" class="form-control">
+        <option value="">--- اختر الطالب ---</option>
+        {% for student in students %}
+          <option value="{{ student.id }}">
+            {{ student.first_name }} {{ student.last_name }} ({{ student.academic_level.name }})
+          </option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="mt-3" style="display: flex;align-items: center;justify-content: center;">
+        <button type="button" id="record-attendance-btn" class="btn btn-success">تسجيل الحضور</button>
+    </div>
+    
+    <div class="attendance-instructions mt-4">
+      <h3>تعليمات تسجيل الحضور:</h3>
+      <ul>
+        <li>تأكد من اختيار الحصة الصحيحة أولاً.</li>
+        <li>قم بمسح بطاقة الطالب أو اختر الطالب من القائمة.</li>
+        <li>اضغط على زر "تسجيل الحضور".</li>
+        <li>يمكن تسجيل الحضور من ساعتين قبل بداية الحصة وحتى ساعتين بعد بدايتها.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div class="my-3"> <!-- New container for the button -->
+    <button id="mark-all-absent-btn" class="btn btn-warning" style="display: none;">تسجيل غياب للكل (للطلاب غير المسجلين في هذه الحصة)</button>
+</div>
+
+<div class="row">
+  <div class="col-md-6">
+    <div class="card mt-4">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <h2 class="card-title mb-0">سجل الحضور للحصة المختارة</h2>
+        {# Button moved above the row of tables #}
+      </div>
+      <div class="card-body">
+        <div class="table-container">
+          <table class="table table-striped">
+        <thead>
+          <tr>
+            <th>اسم الطالب</th>
+            <th>وقت التسجيل</th>
+            <th>حالة الدفع</th>
+            <th>إجراء</th>
+          </tr>
+        </thead>
+        <tbody id="today-attendance-tbody">
+          <tr id="no-attendance-row">
+            <td colspan="4" class="text-center">الرجاء اختيار حصة لعرض سجل الحضور.</td>
+          </tr>
+          <!-- Attendance rows will be populated here by JavaScript -->
+        </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="card mt-4">
+      <div class="card-header">
+        <h2 class="card-title mb-0">سجل الغياب للحصة المختارة</h2>
+      </div>
+      <div class="card-body">
+        <div class="table-container">
+          <table class="table table-striped">
+            <thead>
+              <tr>
+                <th>اسم الطالب</th>
+                <th>الحالة</th>
+                <th>ملاحظات</th>
+                {# Add an action column if needed for excused absences later #}
+              </tr>
+            </thead>
+            <tbody id="absence-record-tbody">
+              <tr id="no-absence-row">
+                <td colspan="3" class="text-center">الرجاء اختيار حصة لعرض سجل الغياب.</td>
+              </tr>
+              <!-- Absence rows will be populated here by JavaScript -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- Teacher Attendance Confirmation Modal (will be created dynamically) -->
+<div id="teacher-confirmation-modal" class="modal" style="display: none;">
+  <div class="modal-content">
+    <div class="modal-header">
+      <h3>تأكيد حضور المدرس</h3>
+      <span class="close">&times;</span>
+    </div>
+    <div class="modal-body">
+      <p>هل حضر المدرس للحصة؟</p>
+      <div class="group-info">
+        <p>الفوج: <span id="confirmation-group-name"></span></p>
+        <p>المدرس: <span id="confirmation-teacher-name"></span></p>
+        <p>الوقت: <span id="confirmation-session-time"></span></p>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button id="teacher-present" class="btn btn-success">نعم، حضر</button>
+      <button id="teacher-absent" class="btn btn-danger">لا، لم يحضر</button>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    // handleAttendanceRegistration(); // Removed as it's called in static/js/main.js
+
+    const sessionSelect = document.getElementById('session-select');
+    const attendanceTableBody = document.getElementById('today-attendance-tbody'); // For present students
+    const noAttendanceRow = document.getElementById('no-attendance-row'); // For present students
+    const absenceTableBody = document.getElementById('absence-record-tbody'); // For absent students
+    const noAbsenceRow = document.getElementById('no-absence-row'); // For absent students
+    const studentSelect = document.getElementById('student-select');
+    const scanInput = document.getElementById('scan-input'); // Added for record button state
+    const recordButton = document.getElementById('record-attendance-btn'); // Added for record button state
+    let presentStudentIds = [];
+    // allAttendanceDataForSession is not needed at this higher scope if processed within fetchAndDisplayAttendance
+
+    // Add a global or suitably scoped object to track fetching status
+    if (typeof window.fetchAndPopulateGroupStudentsStatus === 'undefined') {
+        window.fetchAndPopulateGroupStudentsStatus = {};
+    }
+    if (typeof window.fetchAndDisplayAttendanceStatus === 'undefined') {
+        window.fetchAndDisplayAttendanceStatus = {};
+    }
+
+    async function fetchAndDisplayAttendance(sessionId) {
+        console.log('fetchAndDisplayAttendance START - Session ID:', sessionId, 'Timestamp:', new Date().toISOString());
+
+        if (sessionId && window.fetchAndDisplayAttendanceStatus[sessionId]) {
+            console.log(`[fetchAndDisplayAttendance] Already fetching for sessionId: ${sessionId}. Aborting.`);
+            return presentStudentIds; // Return current (possibly empty) list or a promise if needed
+        }
+        if (sessionId) {
+            window.fetchAndDisplayAttendanceStatus[sessionId] = true;
+        }
+
+        try {
+            console.log("[fetchAndDisplayAttendance] Called with sessionId:", sessionId); // Moved after flag check
+            presentStudentIds = []; // Reset for the new session
+
+            // Clear and set default message for Present table
+        console.log('Clearing attendanceTableBody. Current rows:', attendanceTableBody.rows.length);
+        while (attendanceTableBody.firstChild) {
+            attendanceTableBody.removeChild(attendanceTableBody.firstChild);
+        }
+        noAttendanceRow.querySelector('td').textContent = 'الرجاء اختيار حصة لعرض سجل الحضور.';
+        attendanceTableBody.appendChild(noAttendanceRow);
+        noAttendanceRow.style.display = ''; // Ensure it's visible initially
+
+        // Clear and set default message for Absent table
+        console.log('Clearing absenceTableBody. Current rows:', absenceTableBody.rows.length);
+        while (absenceTableBody.firstChild) {
+            absenceTableBody.removeChild(absenceTableBody.firstChild);
+        }
+        noAbsenceRow.querySelector('td').textContent = 'الرجاء اختيار حصة لعرض سجل الغياب.';
+        absenceTableBody.appendChild(noAbsenceRow);
+        noAbsenceRow.style.display = ''; // Ensure it's visible initially
+
+        if (!sessionId) {
+            return presentStudentIds; // Return empty list
+        }
+
+        const apiUrl = `/api/session/${sessionId}/attendance/`;
+        try {
+            const response = await fetch(apiUrl);
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            const data = await response.json();
+            console.log('API attendance data received:', data);
+            const allSessionAttendanceRecords = data.attendance || [];
+
+            // 1. Populate Present Students Table & collect present IDs
+            presentStudentIds = []; // Reset before populating for the current session
+            const presentStudentsRecords = allSessionAttendanceRecords.filter(record => record.present);
+
+            if (presentStudentsRecords.length > 0) {
+                noAttendanceRow.style.display = 'none';
+                presentStudentsRecords.forEach(record => {
+                    presentStudentIds.push(record.student_id);
+
+                    const row = attendanceTableBody.insertRow();
+                    row.insertCell().textContent = `${record.first_name} ${record.last_name}`;
+                    row.insertCell().textContent = record.attendance_time ? new Date(record.attendance_time).toLocaleString('sv-SE') : 'N/A';
+
+                    const paymentCell = row.insertCell();
+                    const paymentBadge = document.createElement('span');
+                    paymentBadge.classList.add('badge');
+                    if (record.paid) {
+                        paymentBadge.classList.add('badge-success');
+                        paymentBadge.textContent = 'مدفوعة';
+                    } else {
+                        paymentBadge.classList.add('badge-danger');
+                        paymentBadge.textContent = 'غير مدفوعة';
+                    }
+                    paymentCell.appendChild(paymentBadge);
+
+                    const actionCell = row.insertCell();
+                    const cancelButton = document.createElement('button');
+                    cancelButton.classList.add('btn', 'btn-danger', 'btn-sm', 'cancel-attendance-btn');
+                    cancelButton.dataset.studentId = record.student_id;
+                    cancelButton.dataset.sessionId = sessionId;
+                    cancelButton.textContent = 'إلغاء';
+                    actionCell.appendChild(cancelButton);
+                });
+            } else {
+                noAttendanceRow.style.display = '';
+                noAttendanceRow.querySelector('td').textContent = 'لا يوجد طلاب حاضرون لهذه الحصة.';
+            }
+
+            // 2. Fetch all students for the group
+            const selectedOption = sessionSelect.options[sessionSelect.selectedIndex];
+            const groupId = selectedOption.dataset.groupId;
+            let allGroupStudents = [];
+
+            if (groupId) {
+                try {
+                    const groupStudentsResponse = await fetch(`/api/group/${groupId}/students/`);
+                    if (!groupStudentsResponse.ok) throw new Error(`HTTP error fetching group students! status: ${groupStudentsResponse.status}`);
+                    const groupData = await groupStudentsResponse.json();
+                    allGroupStudents = groupData.students || [];
+                } catch (groupError) {
+                    console.error('Error fetching group students for absence list:', groupError);
+                    noAbsenceRow.querySelector('td').textContent = 'خطأ في جلب طلاب الفوج للغيابات.';
+                    // Do not proceed further if group students cannot be fetched
+                    if (sessionId) window.fetchAndDisplayAttendanceStatus[sessionId] = false;
+                    return presentStudentIds;
+                }
+            }
+
+            // 3. Populate Absent Students Table
+            const attendanceMapByStudentId = new Map(allSessionAttendanceRecords.map(record => [record.student_id, record]));
+            let absentStudentsDisplayedCount = 0;
+
+            allGroupStudents.forEach(groupStudent => {
+                if (!presentStudentIds.includes(groupStudent.id)) { // Student is not in the present list
+                    absentStudentsDisplayedCount++;
+                    const row = absenceTableBody.insertRow();
+                    row.insertCell().textContent = `${groupStudent.first_name} ${groupStudent.last_name}`;
+
+                    const statusCell = row.insertCell();
+                    const notesCell = row.insertCell(); // For "excused" or other notes
+
+                    const attendanceRecord = attendanceMapByStudentId.get(groupStudent.id);
+
+                    if (attendanceRecord) { // Has an attendance record, must be present=false
+                        if (attendanceRecord.excused_absence) {
+                            statusCell.innerHTML = '<span class="badge badge-warning">غائب (معذور)</span>';
+                        } else {
+                            statusCell.innerHTML = '<span class="badge badge-danger">غائب (غير معذور)</span>';
+                        }
+                    } else { // No attendance record exists for this student in this session
+                        statusCell.innerHTML = '<span class="badge badge-secondary">لم يسجل حضور</span>';
+                        notesCell.textContent = '(يعتبر غائب)';
+                    }
+                }
+            });
+
+            if (absentStudentsDisplayedCount > 0) {
+                noAbsenceRow.style.display = 'none';
+            } else {
+                noAbsenceRow.style.display = '';
+                if (allGroupStudents.length > 0 && presentStudentIds.length === allGroupStudents.length) {
+                    noAbsenceRow.querySelector('td').textContent = 'جميع طلاب الفوج حاضرون.';
+                } else if (allGroupStudents.length === 0) {
+                    noAbsenceRow.querySelector('td').textContent = 'لا يوجد طلاب مسجلون في هذا الفوج.';
+                } else {
+                    noAbsenceRow.querySelector('td').textContent = 'لا يوجد طلاب غائبون أو لم يسجل حضورهم لهذه الحصة.';
+                }
+            }
+
+        } catch (error) {
+            console.error('Error in fetchAndDisplayAttendance:', error);
+            // Reset Present Table on error
+            attendanceTableBody.innerHTML = '';
+            noAttendanceRow.style.display = '';
+            noAttendanceRow.querySelector('td').textContent = 'حدث خطأ أثناء جلب بيانات الحضور.';
+            attendanceTableBody.appendChild(noAttendanceRow);
+
+            // Reset Absent Table on error
+            absenceTableBody.innerHTML = '';
+            noAbsenceRow.style.display = '';
+            noAbsenceRow.querySelector('td').textContent = 'حدث خطأ أثناء جلب بيانات الغياب.';
+            absenceTableBody.appendChild(noAbsenceRow);
+        } // This closes the main try block
+        finally {
+            if (sessionId) {
+                window.fetchAndDisplayAttendanceStatus[sessionId] = false;
+                console.log(`[fetchAndDisplayAttendance] Finished & Reset Flag for Session ID: ${sessionId}, Timestamp:`, new Date().toISOString());
+            }
+        }
+        // The following logs were already part of the function, ensure they are outside finally if they should always run
+        // However, the return should be inside the try or after finally if it depends on try's success.
+        // For now, keeping the original placement relative to the core logic.
+        console.log("[fetchAndDisplayAttendance] Returning presentStudentIds:", presentStudentIds);
+        console.log('fetchAndDisplayAttendance END - Session ID:', sessionId, 'Timestamp:', new Date().toISOString());
+        return presentStudentIds; // Crucial for student dropdown logic
+    }
+
+    // Function to fetch and populate students for a group
+    async function fetchAndPopulateGroupStudents(groupId, currentPresentStudentIds) {
+        console.log("[fetchAndPopulateGroupStudents] Called with groupId:", groupId, "currentPresentStudentIds:", currentPresentStudentIds);
+
+        // Clear existing options in studentSelect
+        studentSelect.innerHTML = '';
+
+        if (!groupId) {
+            const defaultOption = document.createElement('option');
+            defaultOption.value = "";
+            defaultOption.textContent = "--- يرجى اختيار حصة أولاً ---";
+            studentSelect.appendChild(defaultOption);
+            console.log("[fetchAndPopulateGroupStudents] No groupId provided. Student dropdown reset.");
+            return;
+        }
+
+        // Add a "loading" option while fetching
+        const loadingOption = document.createElement('option');
+        loadingOption.value = "";
+        loadingOption.textContent = "جاري تحميل الطلاب...";
+        studentSelect.appendChild(loadingOption);
+
+        // Check for fetching status to prevent multiple simultaneous calls for the same group
+        if (window.fetchAndPopulateGroupStudentsStatus[groupId]) {
+            console.log(`[fetchAndPopulateGroupStudents] Already fetching for groupId: ${groupId}. Aborting.`);
+            return; // Do not proceed if already fetching for this group
+        }
+        window.fetchAndPopulateGroupStudentsStatus[groupId] = true; // Set fetching flag
+
+        const apiUrl = `/api/group/${groupId}/students/`;
+        console.log("[fetchAndPopulateGroupStudents] Fetching students from:", apiUrl);
+
+        try {
+            const response = await fetch(apiUrl);
+            if (!response.ok) {
+                throw new Error(`HTTP error! status: ${response.status}`);
+            }
+            const data = await response.json();
+            console.log("[fetchAndPopulateGroupStudents] Received data from API:", data);
+
+            // Clear loading/previous options before adding new ones
+            studentSelect.innerHTML = '';
+            const defaultOption = document.createElement('option');
+            defaultOption.value = "";
+            defaultOption.textContent = "--- اختر الطالب ---";
+            studentSelect.appendChild(defaultOption);
+
+            if (data.students && data.students.length > 0) {
+                data.students.forEach(student => {
+                    const option = document.createElement('option');
+                    option.value = student.id;
+                    let studentText = `${student.first_name} ${student.last_name}`;
+                    if (currentPresentStudentIds.includes(student.id)) {
+                        studentText += " (حاضر)";
+                        option.disabled = true;
+                    }
+                    option.textContent = studentText;
+                    studentSelect.appendChild(option);
+                });
+                console.log("[fetchAndPopulateGroupStudents] Students populated for group:", groupId);
+            } else {
+                // No students in this group, or data.students is empty.
+                // Change the default option to reflect this.
+                defaultOption.textContent = "--- لا يوجد طلاب في هذا الفوج ---";
+                console.log("[fetchAndPopulateGroupStudents] No students found for group:", groupId);
+            }
+        } catch (error) {
+            console.error('[fetchAndPopulateGroupStudents] Error fetching group students:', error);
+            studentSelect.innerHTML = ''; // Clear again on error
+            const errorOption = document.createElement('option');
+            errorOption.value = "";
+            errorOption.textContent = "--- خطأ في تحميل الطلاب ---";
+            studentSelect.appendChild(errorOption);
+        } finally {
+            window.fetchAndPopulateGroupStudentsStatus[groupId] = false; // Reset fetching flag
+            console.log(`[fetchAndPopulateGroupStudents] Finished fetching for groupId: ${groupId}. Resetting flag.`);
+        }
+    }
+
+    // Function to manage record button state
+    function updateRecordButtonState() {
+        if (studentSelect.value || scanInput.value.trim() !== '') {
+            recordButton.disabled = false;
+        } else {
+            recordButton.disabled = true;
+        }
+        console.log("[updateRecordButtonState] Button disabled state:", recordButton.disabled);
+    }
+
+    if (sessionSelect) {
+        sessionSelect.addEventListener('change', async function() { // Make the event listener async
+            console.log("[sessionSelect change] Event triggered.");
+            const selectedSessionId = this.value;
+            const selectedOption = this.options[this.selectedIndex];
+            const groupId = selectedOption.dataset.groupId;
+            console.log("[sessionSelect change] selectedSessionId:", selectedSessionId, "groupId:", groupId);
+
+            // Fetch attendance first and get the list of present student IDs
+            const currentPresentIds = await fetchAndDisplayAttendance(selectedSessionId);
+
+            // Then, fetch and populate group students, passing the present IDs
+            await fetchAndPopulateGroupStudents(groupId, currentPresentIds);
+            updateRecordButtonState(); // Update button state after populating students
+        });
+    }
+
+    // Add event listeners for studentSelect and scanInput to manage recordButton state
+    if (studentSelect) {
+        studentSelect.addEventListener('change', updateRecordButtonState);
+    }
+    if (scanInput) {
+        scanInput.addEventListener('input', updateRecordButtonState);
+    }
+
+    // Initial state for the record button
+    if(recordButton) { // Ensure recordButton exists before trying to disable or call updateRecordButtonState
+      recordButton.disabled = true;
+      updateRecordButtonState(); // Call once to set initial state
+    }
+    
+    // TODO: Ensure this list refreshes after new attendance is recorded via api_record_attendance.
+    // One way is to make handleAttendanceRegistration or its success callback call:
+    // if (sessionSelect.value) {
+    //     const updatedPresentIds = await fetchAndDisplayAttendance(sessionSelect.value);
+    //     const selectedOption = sessionSelect.options[sessionSelect.selectedIndex];
+    //     const groupId = selectedOption.dataset.groupId;
+    //     await fetchAndPopulateGroupStudents(groupId, updatedPresentIds);
+    // }
+    // This depends on where handleAttendanceRegistration is defined (likely main.js or similar).
+
+    const markAllAbsentBtn = document.getElementById('mark-all-absent-btn');
+
+    // Update session select listener to show/hide markAllAbsentBtn
+    if (sessionSelect) {
+        sessionSelect.addEventListener('change', async function() { // Make the event listener async
+            const selectedSessionId = this.value;
+            const selectedOption = this.options[this.selectedIndex];
+            const groupId = selectedOption.dataset.groupId;
+
+            if (selectedSessionId) {
+                markAllAbsentBtn.style.display = 'inline-block'; // Show button
+            } else {
+                markAllAbsentBtn.style.display = 'none'; // Hide button
+            }
+
+            // Fetch attendance first and get the list of present student IDs
+            const currentPresentIds = await fetchAndDisplayAttendance(selectedSessionId);
+
+            // Then, fetch and populate group students, passing the present IDs
+            await fetchAndPopulateGroupStudents(groupId, currentPresentIds);
+        });
+        // Initial check in case a session is already selected on page load (e.g. due to browser back button)
+        if (sessionSelect.value) {
+            markAllAbsentBtn.style.display = 'inline-block';
+        } else {
+            markAllAbsentBtn.style.display = 'none';
+        }
+    }
+
+
+    // Helper function to get CSRF token
+    function getCookie(name) {
+        let cookieValue = null;
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const cookie = cookies[i].trim();
+                if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                    break;
+                }
+            }
+        }
+        return cookieValue;
+    }
+    const csrftoken = getCookie('csrftoken');
+
+    // Event listener for cancel attendance buttons
+    attendanceTableBody.addEventListener('click', async function(event) {
+        if (event.target.classList.contains('cancel-attendance-btn')) {
+            event.preventDefault();
+
+            const button = event.target;
+            const studentId = button.dataset.studentId;
+            const currentSessionId = button.dataset.sessionId;
+
+            if (!confirm('هل أنت متأكد من إلغاء حضور هذا الطالب؟')) {
+                return;
+            }
+
+            const cancelApiUrl = '/api/attendance/cancel/';
+            button.disabled = true;
+            button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+
+
+            try {
+                const response = await fetch(cancelApiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-CSRFToken': csrftoken
+                    },
+                    body: JSON.stringify({
+                        session_id: currentSessionId,
+                        student_id: studentId
+                    })
+                });
+
+                const result = await response.json();
+
+                if (response.ok && result.status === 'success') { // Check response.ok as well
+                    alert(result.message || 'تم إلغاء الحضور بنجاح.');
+                    // Refresh both attendance table and student dropdown
+                    if (sessionSelect.value === currentSessionId) {
+                        const updatedPresentIds = await fetchAndDisplayAttendance(currentSessionId);
+                        const selectedOption = sessionSelect.options[sessionSelect.selectedIndex];
+                        if (selectedOption && selectedOption.dataset && selectedOption.dataset.groupId) {
+                             const groupId = selectedOption.dataset.groupId;
+                             await fetchAndPopulateGroupStudents(groupId, updatedPresentIds);
+                        } else if (selectedOption && selectedOption.value === "") {
+                            await fetchAndPopulateGroupStudents(null, []);
+                        } else {
+                            console.warn("Could not determine groupId to refresh student list for cancellation.");
+                            await fetchAndPopulateGroupStudents(null, []);
+                        }
+                    }
+                } else {
+                    alert('فشل إلغاء الحضور: ' + (result.message || 'خطأ غير معروف.'));
+                    button.disabled = false;
+                    button.textContent = 'إلغاء';
+                }
+            } catch (error) {
+                console.error('Error cancelling attendance:', error);
+                alert('حدث خطأ أثناء محاولة إلغاء الحضور.');
+                button.disabled = false;
+                button.textContent = 'إلغاء';
+            }
+        }
+    });
+
+    // Event listener for Mark All Absent button
+    if (markAllAbsentBtn) {
+        markAllAbsentBtn.addEventListener('click', async function() {
+            const currentSessionId = sessionSelect.value;
+            if (!currentSessionId) {
+                alert('الرجاء اختيار حصة أولاً.');
+                return;
+            }
+
+            if (!confirm('هل أنت متأكد من تسجيل جميع الطلاب غير المسجلين في هذه الحصة كـ "غائب"؟')) {
+                return;
+            }
+
+            const markAbsentApiUrl = `/api/session/${currentSessionId}/mark_all_absent/`;
+            this.disabled = true;
+            this.innerHTML = '<i class="fas fa-spinner fa-spin"></i> جاري التسجيل...';
+
+            try {
+                const response = await fetch(markAbsentApiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'X-CSRFToken': csrftoken,
+                        // 'Content-Type': 'application/json' // Not strictly needed for empty body POSTs but good practice
+                    }
+                    // No body needed for this specific POST request as session_id is in URL
+                });
+
+                const result = await response.json();
+
+                if (response.ok && result.status === 'success') {
+                    alert(result.message || `تم تسجيل غياب لـ ${result.absent_count} طالب.`);
+                    // Refresh data
+                    const updatedPresentIds = await fetchAndDisplayAttendance(currentSessionId);
+                    const selectedOption = sessionSelect.options[sessionSelect.selectedIndex];
+                    if (selectedOption && selectedOption.dataset && selectedOption.dataset.groupId) {
+                        const groupId = selectedOption.dataset.groupId;
+                        await fetchAndPopulateGroupStudents(groupId, updatedPresentIds);
+                    } else if (selectedOption && selectedOption.value === "") {
+                        await fetchAndPopulateGroupStudents(null, []);
+                    } else {
+                         console.warn("Could not determine groupId to refresh student list for mark all absent.");
+                         await fetchAndPopulateGroupStudents(null, []);
+                    }
+                } else {
+                    alert('فشل تسجيل الغياب للكل: ' + (result.message || 'خطأ غير معروف.'));
+                }
+            } catch (error) {
+                console.error('Error marking all absent:', error);
+                alert('حدث خطأ أثناء محاولة تسجيل الغياب للكل.');
+            } finally {
+                this.disabled = false;
+                this.textContent = 'تسجيل غياب للكل (للطلاب غير المسجلين)';
+            }
+        });
+    }
+});
+</script>
+{% endblock %}

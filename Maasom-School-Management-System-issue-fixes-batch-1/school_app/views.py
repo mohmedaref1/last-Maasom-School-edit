@@ -1663,6 +1663,7 @@ def payment_report(request):
     start_date = None
     end_date = None
     errors = []
+    report_period_display = ""
 
     if period_type == 'custom' and start_date_str and end_date_str:
         try:
@@ -2626,12 +2627,11 @@ def teacher_monthly_payment_view(request, teacher_id):
     taught_groups = Group.objects.filter(teacher=teacher).select_related('subject')
 
     selected_group_id = request.GET.get('group_id')
-    # This is the teacher's earning per student per session
-    teacher_price_per_student_session_str = request.GET.get('teacher_price_per_student_session', '')
+    teacher_price_per_student_session_str = request.GET.get('teacher_price_per_student_session')
 
     group_details = None
     sessions_to_display = []
-    calculated_payment_details = request.session.get('calculated_teacher_payment_details', None) # Load from session
+    calculated_payment_details = request.session.get('calculated_teacher_payment_details', None)
 
     page_title = f"الدفع الشهري للمدرس: {teacher.first_name} {teacher.last_name}"
 
@@ -2641,64 +2641,43 @@ def teacher_monthly_payment_view(request, teacher_id):
                 teacher_price_per_student_session = Decimal(teacher_price_per_student_session_str)
                 if teacher_price_per_student_session <= 0:
                     messages.error(request, "سعر المدرس لكل طالب لكل حصة يجب أن يكون رقماً موجباً.")
-                    # Reset for safety, or handle as needed
                     teacher_price_per_student_session_str = ''
                 else:
-                    selected_group = get_object_or_404(Group, id=selected_group_id, teacher=teacher)
-                    group_details = selected_group
-
-                    # Fetch sessions for the selected group that the teacher attended and has not been compensated for.
+                    group_details = get_object_or_404(Group, id=selected_group_id, teacher=teacher)
                     sessions_for_payment_calculation = Session.objects.filter(
-                        group=selected_group,
+                        group=group_details,
                         teacher_attended=True,
                         teacher_compensated=False
                     ).order_by('date', 'start_time').prefetch_related('attendance_set__student', 'group__students')
-
-                    # Determine student effective enrollment dates (first actual attendance) for the selected group
-                    from django.db.models import Min
-                    first_attended_dates = Attendance.objects.filter(
-                        student__in=selected_group.students.all(),
-                        session__group=selected_group,
-                        present=True
-                    ).values('student_id').annotate(first_date=Min('session__date'))
-
-                    student_effective_enrollment_dates = {
-                        item['student_id']: item['first_date'] for item in first_attended_dates
+                    student_enrollment_dates = {
+                        sg.student_id: sg.date_enrolled
+                        for sg in StudentGroup.objects.filter(group=group_details)
                     }
-
                     for session_obj in sessions_for_payment_calculation:
                         student_statuses = []
-                        for student_in_group in selected_group.students.all(): # Iterate over students in this group
-                            enrollment_date = student_effective_enrollment_dates.get(student_in_group.id)
-
-                            # Skip student if session is before their effective enrollment date
+                        for student_in_group in group_details.students.all():
+                            enrollment_date = student_enrollment_dates.get(student_in_group.id)
                             if enrollment_date and session_obj.date < enrollment_date:
-                                status_display = "قبل الالتحاق"
-                                # Mark as not relevant for payment calculation by default
                                 student_statuses.append({
                                     'id': student_in_group.id,
                                     'name': f"{student_in_group.first_name} {student_in_group.last_name}",
-                                    'status': status_display,
-                                    'attendance_id': None, # No attendance record applicable
-                                    'is_excused': False, # Not applicable
-                                    'is_present': False, # Not applicable
+                                    'status': "قبل الالتحاق",
+                                    'attendance_id': None,
+                                    'is_excused': False,
+                                    'is_present': False,
                                     'not_yet_enrolled_for_session': True
                                 })
-                                continue # Move to the next student for this session
-
-                            # Get or create attendance record if student was enrolled
+                                continue
                             attendance, created = Attendance.objects.get_or_create(
                                 student=student_in_group,
                                 session=session_obj,
-                                defaults={'present': False, 'excused_absence': False} # student_paid_for_session is not directly relevant here
+                                defaults={'present': False, 'excused_absence': False}
                             )
-
-                            status_display = "غائب (غير معذور)" # Default for new or non-present, non-excused
+                            status_display = "غائب (غير معذور)"
                             if attendance.present:
                                 status_display = "حاضر"
                             elif attendance.excused_absence:
                                 status_display = "غائب (معذور)"
-
                             student_statuses.append({
                                 'id': student_in_group.id,
                                 'name': f"{student_in_group.first_name} {student_in_group.last_name}",
@@ -2708,25 +2687,15 @@ def teacher_monthly_payment_view(request, teacher_id):
                                 'is_present': attendance.present,
                                 'not_yet_enrolled_for_session': False
                             })
-
                         sessions_to_display.append({
                             'session_id': session_obj.id,
                             'date': session_obj.date,
                             'time': session_obj.start_time,
-                            'student_statuses': student_statuses, # Corrected key name
+                            'student_statuses': student_statuses,
                         })
-
-            except Group.DoesNotExist:
-                messages.error(request, "الفوج المحدد غير صحيح أو لا يتبع لهذا المدرس.")
-                group_details = None # Reset group_details
-            except ValueError: # For Decimal conversion
+            except (ValueError, TypeError):
                 messages.error(request, "الرجاء إدخال سعر صحيح للمدرس لكل طالب لكل حصة.")
-                teacher_price_per_student_session_str = '' # Reset on error
-            except Exception as e:
-                logger.error(f"Error in TeacherMonthlyPayment GET: {e}", exc_info=True)
-                messages.error(request, "حدث خطأ غير متوقع أثناء تحميل البيانات.")
-                group_details = None
-                sessions_to_display = []
+                teacher_price_per_student_session_str = ''
 
         # If coming from a POST redirect (e.g. after calculate_payment or process_payment)
         # calculated_payment_details might already be loaded from session at the start of the view.
